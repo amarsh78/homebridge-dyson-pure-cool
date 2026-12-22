@@ -202,6 +202,109 @@ describe('DysonLinkDevice', () => {
         }),
       );
     });
+
+    const dp04State = (productState: Record<string, string>): MqttMessage => ({
+      topic: '520/ABC-AB-12345678/status/current',
+      payload: Buffer.from('{}'),
+      data: { msg: 'STATE-CHANGE', 'product-state': productState },
+    });
+
+    it('should resume the last speed when turned back on, not the default 4', async () => {
+      // Running at speed 7, then switched off (the DP04 reports no speed while off)
+      dp04MqttClient._emit('message', dp04State({ fpwr: 'ON', auto: 'OFF', fnsp: '0007' }));
+      dp04MqttClient._emit('message', dp04State({ fpwr: 'OFF', fnsp: 'OFF' }));
+
+      await dp04Device.setFanPower(true);
+      await flushMicrotasks();
+
+      const command = sentCommand(dp04MqttClient, 0);
+      expect(command.data).toMatchObject({ fpwr: 'ON', auto: 'OFF', fnsp: '0007' });
+    });
+
+    it('should send no speed when none is known yet, so the fan resumes its own', async () => {
+      dp04MqttClient._emit('message', dp04State({ fpwr: 'OFF', fnsp: 'OFF' }));
+
+      await dp04Device.setFanPower(true);
+      await flushMicrotasks();
+
+      const command = sentCommand(dp04MqttClient, 0);
+      expect(command.data).toMatchObject({ fpwr: 'ON', auto: 'OFF' });
+      expect(command.data).not.toHaveProperty('fnsp');
+    });
+
+    describe('night mode keeps the chosen speed', () => {
+      const running = (fnsp: string, extra: Record<string, string> = {}) =>
+        dp04MqttClient._emit('message', dp04State({ fpwr: 'ON', auto: 'OFF', nmod: 'OFF', fnsp, ...extra }));
+
+      it('puts speed 10 back after the fan drops it to 4 for night mode', async () => {
+        running('0010');
+        await dp04Device.setNightMode(true);
+        await flushMicrotasks();
+        expect(sentCommand(dp04MqttClient, 0).data).toEqual({ nmod: 'ON' });
+
+        // The fan lowers itself to 4 when night mode switches on
+        dp04MqttClient._emit('message', dp04State({ nmod: 'ON', fnsp: '0004' }));
+        await flushMicrotasks();
+
+        expect(dp04MqttClient.publishCommand).toHaveBeenCalledTimes(2);
+        expect(sentCommand(dp04MqttClient, 1).data).toMatchObject({ fnsp: '0010' });
+      });
+
+      it('leaves a speed of 4 or lower alone', async () => {
+        running('0003');
+        await dp04Device.setNightMode(true);
+        await flushMicrotasks();
+        dp04MqttClient._emit('message', dp04State({ nmod: 'ON' }));
+        await flushMicrotasks();
+
+        expect(dp04MqttClient.publishCommand).toHaveBeenCalledTimes(1);
+      });
+
+      it('does nothing in auto mode', async () => {
+        running('AUTO', { auto: 'ON' });
+        await dp04Device.setNightMode(true);
+        await flushMicrotasks();
+        dp04MqttClient._emit('message', dp04State({ nmod: 'ON', fnsp: '0004' }));
+        await flushMicrotasks();
+
+        expect(dp04MqttClient.publishCommand).toHaveBeenCalledTimes(1);
+      });
+
+      it('does nothing when night mode was already on', async () => {
+        running('0010', { nmod: 'ON' });
+        await dp04Device.setNightMode(true);
+        await flushMicrotasks();
+        dp04MqttClient._emit('message', dp04State({ fnsp: '0004' }));
+        await flushMicrotasks();
+
+        expect(dp04MqttClient.publishCommand).toHaveBeenCalledTimes(1);
+      });
+
+      it('gives up if the fan has not lowered the speed within 10 seconds', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        try {
+          running('0010');
+          await dp04Device.setNightMode(true);
+          await vi.advanceTimersByTimeAsync(11_000);
+          dp04MqttClient._emit('message', dp04State({ nmod: 'ON', fnsp: '0004' }));
+          await vi.advanceTimersByTimeAsync(0);
+
+          expect(dp04MqttClient.publishCommand).toHaveBeenCalledTimes(1);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+    });
+
+    it('should still turn on in auto mode when the fan was in auto', async () => {
+      dp04MqttClient._emit('message', dp04State({ fpwr: 'OFF', auto: 'ON', fnsp: 'AUTO' }));
+
+      await dp04Device.setFanPower(true);
+      await flushMicrotasks();
+
+      const command = sentCommand(dp04MqttClient, 0);
+      expect(command.data).toMatchObject({ fpwr: 'ON', auto: 'ON' });
+    });
   });
 
   describe('activation defaults', () => {

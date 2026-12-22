@@ -6,11 +6,14 @@
  */
 
 import { DysonDevice } from './dysonDevice.js';
-import type { DeviceFeatures, DeviceInfo } from './types.js';
+import type { DeviceFeatures, DeviceInfo, DeviceState } from './types.js';
 import { MessageCodec, FAN_SPEED, HEATING_TEMP, HUMIDITY, PROTOCOL, FORMAT } from '../protocol/messageCodec.js';
 import type { MqttClientFactory } from './dysonDevice.js';
 import type { MqttConnectFn } from '../protocol/mqttClient.js';
 import { getDeviceFeatures, getPowerProtocol, getDeviceByProductType } from '../config/index.js';
+
+/** How long to wait for the fan to lower its speed after night mode switches on */
+const NIGHT_MODE_RESTORE_WINDOW_MS = 10_000;
 
 // ============================================================================
 // DysonLinkDevice
@@ -73,6 +76,12 @@ export class DysonLinkDevice extends DysonDevice {
 
   /** Modes to switch on automatically on the next off -> on transition */
   private activationDefaults: ActivationDefaults = {};
+
+  /**
+   * Last manual speed the device reported while running. Some models (e.g. the
+   * DP04) report no speed while off, so this is what a later power-on resumes.
+   */
+  private lastManualSpeed?: number;
 
   /**
    * Create a new DysonLinkDevice
@@ -147,9 +156,14 @@ export class DysonLinkDevice extends DysonDevice {
     return auto ? { fmod: PROTOCOL.AUTO } : { fmod: PROTOCOL.FAN, fnsp: encodedSpeed };
   }
 
+  /** Speed the device is running at, or the last one it reported, if any */
+  private knownManualSpeed(): number | undefined {
+    return this.state.fanSpeed > 0 ? this.state.fanSpeed : this.lastManualSpeed;
+  }
+
   /** Last manual speed, or the default when the device hasn't reported one */
   private currentManualSpeed(): number {
-    return this.state.fanSpeed > 0 ? this.state.fanSpeed : FAN_SPEED.DEFAULT;
+    return this.knownManualSpeed() ?? FAN_SPEED.DEFAULT;
   }
 
   /**
@@ -173,9 +187,19 @@ export class DysonLinkDevice extends DysonDevice {
       }
 
       this.commandedPower = true;
-      const powerOn = this.usesFpwrProtocol
-        ? this.queueCommand(this.buildPowerOnFields(this.state.autoMode, this.currentManualSpeed()))
-        : this.queueCommand({ fmod: this.state.autoMode ? PROTOCOL.AUTO : PROTOCOL.FAN });
+      // Resume the last speed rather than jumping to the default. When no speed
+      // is known yet (e.g. right after a restart), send no speed at all so the
+      // device resumes its own last speed, as the Dyson app does.
+      const known = this.knownManualSpeed();
+      let powerOnFields: Record<string, string>;
+      if (!this.usesFpwrProtocol) {
+        powerOnFields = { fmod: this.state.autoMode ? PROTOCOL.AUTO : PROTOCOL.FAN };
+      } else if (this.state.autoMode || known !== undefined) {
+        powerOnFields = this.buildPowerOnFields(this.state.autoMode, known ?? FAN_SPEED.DEFAULT);
+      } else {
+        powerOnFields = { fpwr: PROTOCOL.ON, auto: PROTOCOL.OFF };
+      }
+      const powerOn = this.queueCommand(powerOnFields);
 
       await Promise.all([powerOn, this.applyActivationDefaults()]);
     } else {
@@ -258,7 +282,43 @@ export class DysonLinkDevice extends DysonDevice {
    * Set night mode on or off
    */
   async setNightMode(on: boolean): Promise<void> {
+    // The fan lowers its own speed (to 4) the moment night mode switches on, but
+    // accepts a higher speed afterwards. Remember the manual speed now and put it
+    // back once the fan has dropped it, so night mode keeps the speed you chose.
+    const restore = on && !this.state.nightMode && this.state.isOn && !this.state.autoMode
+      ? this.knownManualSpeed()
+      : undefined;
     await this.queueCommand({ nmod: on ? PROTOCOL.ON : PROTOCOL.OFF });
+    if (restore !== undefined) {
+      this.restoreSpeedAfterNightMode(restore);
+    }
+  }
+
+  /**
+   * Wait (briefly) for the fan to report night mode with a lowered speed, then
+   * send the previous speed again. Gives up if the fan is switched off, put in
+   * auto, takes night mode off again, or nothing happens within the time limit.
+   */
+  private restoreSpeedAfterNightMode(speed: number): void {
+    const watch: { timer?: ReturnType<typeof setTimeout>; onChange: (state: DeviceState) => void } = {
+      onChange: () => {},
+    };
+    const stop = (): void => {
+      clearTimeout(watch.timer);
+      this.off('stateChange', watch.onChange);
+    };
+    watch.onChange = (state: DeviceState): void => {
+      if (!state.isOn || state.autoMode) {
+        stop();
+        return;
+      }
+      if (state.nightMode && state.fanSpeed > 0 && state.fanSpeed < speed) {
+        stop();
+        this.setFanSpeed(speed).catch(() => {});
+      }
+    };
+    watch.timer = setTimeout(stop, NIGHT_MODE_RESTORE_WINDOW_MS);
+    this.on('stateChange', watch.onChange);
   }
 
   /**
@@ -377,6 +437,10 @@ export class DysonLinkDevice extends DysonDevice {
 
     if (Object.keys(parsedState).length > 0) {
       this.updateState(parsedState);
+    }
+
+    if (this.state.fanSpeed > 0) {
+      this.lastManualSpeed = this.state.fanSpeed;
     }
   }
 }
