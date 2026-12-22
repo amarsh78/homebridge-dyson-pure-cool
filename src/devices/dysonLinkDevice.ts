@@ -75,6 +75,12 @@ export class DysonLinkDevice extends DysonDevice {
   private activationDefaults: ActivationDefaults = {};
 
   /**
+   * Last manual speed the device reported while running. Some models (e.g. the
+   * DP04) report no speed while off, so this is what a later power-on resumes.
+   */
+  private lastManualSpeed?: number;
+
+  /**
    * Create a new DysonLinkDevice
    *
    * @param deviceInfo - Device information from discovery
@@ -147,9 +153,14 @@ export class DysonLinkDevice extends DysonDevice {
     return auto ? { fmod: PROTOCOL.AUTO } : { fmod: PROTOCOL.FAN, fnsp: encodedSpeed };
   }
 
+  /** Speed the device is running at, or the last one it reported, if any */
+  private knownManualSpeed(): number | undefined {
+    return this.state.fanSpeed > 0 ? this.state.fanSpeed : this.lastManualSpeed;
+  }
+
   /** Last manual speed, or the default when the device hasn't reported one */
   private currentManualSpeed(): number {
-    return this.state.fanSpeed > 0 ? this.state.fanSpeed : FAN_SPEED.DEFAULT;
+    return this.knownManualSpeed() ?? FAN_SPEED.DEFAULT;
   }
 
   /**
@@ -173,9 +184,19 @@ export class DysonLinkDevice extends DysonDevice {
       }
 
       this.commandedPower = true;
-      const powerOn = this.usesFpwrProtocol
-        ? this.queueCommand(this.buildPowerOnFields(this.state.autoMode, this.currentManualSpeed()))
-        : this.queueCommand({ fmod: this.state.autoMode ? PROTOCOL.AUTO : PROTOCOL.FAN });
+      // Resume the last speed rather than jumping to the default. When no speed
+      // is known yet (e.g. right after a restart), send no speed at all so the
+      // device resumes its own last speed, as the Dyson app does.
+      const known = this.knownManualSpeed();
+      let powerOnFields: Record<string, string>;
+      if (!this.usesFpwrProtocol) {
+        powerOnFields = { fmod: this.state.autoMode ? PROTOCOL.AUTO : PROTOCOL.FAN };
+      } else if (this.state.autoMode || known !== undefined) {
+        powerOnFields = this.buildPowerOnFields(this.state.autoMode, known ?? FAN_SPEED.DEFAULT);
+      } else {
+        powerOnFields = { fpwr: PROTOCOL.ON, auto: PROTOCOL.OFF };
+      }
+      const powerOn = this.queueCommand(powerOnFields);
 
       await Promise.all([powerOn, this.applyActivationDefaults()]);
     } else {
@@ -377,6 +398,10 @@ export class DysonLinkDevice extends DysonDevice {
 
     if (Object.keys(parsedState).length > 0) {
       this.updateState(parsedState);
+    }
+
+    if (this.state.fanSpeed > 0) {
+      this.lastManualSpeed = this.state.fanSpeed;
     }
   }
 }

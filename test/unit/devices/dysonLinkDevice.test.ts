@@ -202,6 +202,45 @@ describe('DysonLinkDevice', () => {
         }),
       );
     });
+
+    const dp04State = (productState: Record<string, string>): MqttMessage => ({
+      topic: '520/ABC-AB-12345678/status/current',
+      payload: Buffer.from('{}'),
+      data: { msg: 'STATE-CHANGE', 'product-state': productState },
+    });
+
+    it('should resume the last speed when turned back on, not the default 4', async () => {
+      // Running at speed 7, then switched off (the DP04 reports no speed while off)
+      dp04MqttClient._emit('message', dp04State({ fpwr: 'ON', auto: 'OFF', fnsp: '0007' }));
+      dp04MqttClient._emit('message', dp04State({ fpwr: 'OFF', fnsp: 'OFF' }));
+
+      await dp04Device.setFanPower(true);
+      await flushMicrotasks();
+
+      const command = sentCommand(dp04MqttClient, 0);
+      expect(command.data).toMatchObject({ fpwr: 'ON', auto: 'OFF', fnsp: '0007' });
+    });
+
+    it('should send no speed when none is known yet, so the fan resumes its own', async () => {
+      dp04MqttClient._emit('message', dp04State({ fpwr: 'OFF', fnsp: 'OFF' }));
+
+      await dp04Device.setFanPower(true);
+      await flushMicrotasks();
+
+      const command = sentCommand(dp04MqttClient, 0);
+      expect(command.data).toMatchObject({ fpwr: 'ON', auto: 'OFF' });
+      expect(command.data).not.toHaveProperty('fnsp');
+    });
+
+    it('should still turn on in auto mode when the fan was in auto', async () => {
+      dp04MqttClient._emit('message', dp04State({ fpwr: 'OFF', auto: 'ON', fnsp: 'AUTO' }));
+
+      await dp04Device.setFanPower(true);
+      await flushMicrotasks();
+
+      const command = sentCommand(dp04MqttClient, 0);
+      expect(command.data).toMatchObject({ fpwr: 'ON', auto: 'ON' });
+    });
   });
 
   describe('activation defaults', () => {
